@@ -1,0 +1,10 @@
+/target/
+*.mp4
+*.mkv
+*.avi
+*.webm
+*.mov
+*.mp3
+*.exe
+*.zip
+*_10000x*.txt
