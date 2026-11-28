@@ -61,10 +61,14 @@ Windows может предупредить о неизвестной прогр
    # Fedora
    sudo dnf install ffmpeg-free gcc pkgconf-pkg-config alsa-lib-devel zenity
    # Arch / Manjaro
-   sudo pacman -S ffmpeg base-devel alsa-lib zenity
+   sudo pacman -S ffmpeg base-devel alsa-lib pipewire-alsa zenity
    ```
 
-2. Установи Rust с сайта <https://rustup.rs>.
+2. Установи Rust **1.78 или новее** с сайта <https://rustup.rs>.
+
+   Fedora: если видео не запускается, подключи [RPM Fusion](https://rpmfusion.org) и
+   выполни `sudo dnf swap ffmpeg-free ffmpeg --allowerasing`. Arch с PulseAudio:
+   вместо `pipewire-alsa` ставь `pulseaudio-alsa`.
 3. Скачай `Runner4-Linux.tar.gz` из раздела [Releases](../../releases/latest) и
    распакуй или склонируй репозиторий. Скопируй в эту папку видео и выполни:
 
@@ -94,7 +98,7 @@ Windows может предупредить о неизвестной прогр
 | S | сохранить кадр в TXT шириной 10000 символов |
 | Q, Esc | назад в меню, из меню выход |
 
-D, S и Q работают и в русской раскладке. В Linux полный экран включает сам терминал.
+D, S и Q работают и в русской раскладке. В Linux полный экран включает сам терминал, а ошибки пишутся в `runner4.log`.
 
 ## Настройки
 
@@ -166,6 +170,7 @@ cargo build --release
 - Каждый кадр превращается в символы и ANSI-коды цвета.
 - Перерисовываются только изменившиеся ячейки, кадр выводится одним вызовом.
 - Опоздавшие кадры пропускаются, чтобы картинка не отставала от звука.
+- Кадры готовятся на всех ядрах процессора.
 
 Библиотеки: [crossterm](https://crates.io/crates/crossterm),
 [rodio](https://crates.io/crates/rodio), [rfd](https://crates.io/crates/rfd).

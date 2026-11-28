@@ -1,8 +1,9 @@
 [package]
 name = "runner4"
-version = "4.0.0"
+version = "4.0.1"
 authors = ["DEVUV"]
 edition = "2021"
+rust-version = "1.78"
 
 [dependencies]
 crossterm = "0.27"

@@ -75,7 +75,7 @@ fn find_ffmpeg() -> PathBuf {
     }
     for d in dirs {
         let c = d.join(format!("ffmpeg{}", std::env::consts::EXE_SUFFIX));
-        if c.exists() {
+        if c.is_file() {
             return c;
         }
     }
@@ -83,6 +83,7 @@ fn find_ffmpeg() -> PathBuf {
 }
 
 fn cmd(ff: &Path) -> Command {
+    #[cfg_attr(not(windows), allow(unused_mut))]
     let mut c = Command::new(ff);
     #[cfg(windows)]
     {
@@ -344,14 +345,16 @@ impl Iterator for PcmSource {
     type Item = i16;
     fn next(&mut self) -> Option<i16> {
         while self.pos >= self.buf.len() {
-            match self.rx.recv_timeout(Duration::from_millis(30)) {
-                Ok(b) => {
-                    self.buf = b;
-                    self.pos = 0;
+            // never block the sound thread; silence goes in whole left+right pairs
+            match self.rx.try_recv() {
+                Ok(b) => self.buf = b,
+                Err(mpsc::TryRecvError::Empty) => {
+                    self.buf.clear();
+                    self.buf.extend_from_slice(&[0, 0]);
                 }
-                Err(mpsc::RecvTimeoutError::Timeout) => return Some(0),
                 Err(_) => return None,
             }
+            self.pos = 0;
         }
         let s = self.buf[self.pos];
         self.pos += 1;
@@ -508,9 +511,29 @@ fn boost_color(d: &mut [f32; 3], gamma: &[u8; 256]) {
     }
 }
 
+/// Converts a piece of a frame to UTF-16 for the Windows console (each core converts its own).
+#[cfg(windows)]
+fn to_wide(frame: &[u8], wide: &mut Vec<u16>) {
+    wide.clear();
+    // a frame contains only ASCII and the "▀" character
+    let mut i = 0;
+    while i < frame.len() {
+        if frame[i] < 0x80 {
+            wide.push(frame[i] as u16);
+            i += 1;
+        } else {
+            wide.push(0x2580);
+            i += 3;
+        }
+    }
+}
+/// Linux terminals take the bytes as they are.
+#[cfg(not(windows))]
+fn to_wide(_frame: &[u8], _wide: &mut Vec<u16>) {}
+
 /// Writes a finished frame. On the Windows console with a single WriteConsoleW call:
 /// the standard stdout splits a frame into small pieces, causing lag and tearing.
-fn emit(frame: &[u8], wide: &mut Vec<u16>, out: &mut impl Write) -> io::Result<()> {
+fn emit(frame: &[u8], wide: &[u16], out: &mut impl Write) -> io::Result<()> {
     #[cfg(windows)]
     {
         #[link(name = "kernel32")]
@@ -518,18 +541,6 @@ fn emit(frame: &[u8], wide: &mut Vec<u16>, out: &mut impl Write) -> io::Result<(
             fn WriteConsoleW(h: isize, text: *const u16, len: u32, written: *mut u32, reserved: *const u8) -> i32;
         }
         out.flush()?;
-        wide.clear();
-        // a frame contains only ASCII and the "▀" character
-        let mut i = 0;
-        while i < frame.len() {
-            if frame[i] < 0x80 {
-                wide.push(frame[i] as u16);
-                i += 1;
-            } else {
-                wide.push(0x2580);
-                i += 3;
-            }
-        }
         let handle = unsafe { GetStdHandle(-11i32 as u32) };
         let mut done = 0usize;
         while done < wide.len() {
@@ -548,6 +559,8 @@ fn emit(frame: &[u8], wide: &mut Vec<u16>, out: &mut impl Write) -> io::Result<(
             return Err(io::Error::last_os_error());
         }
     }
+    #[cfg(not(windows))]
+    let _ = wide; // only the Windows console needs UTF-16
     out.write_all(frame)?;
     out.flush()
 }
@@ -573,6 +586,116 @@ struct Renderer {
     gamma: [u8; 256],
     buf: Vec<u8>,
     wide: Vec<u16>,
+    parts: Vec<(Vec<u8>, Vec<u16>)>, // text buffers, one pair per CPU core
+}
+
+/// Number of threads for drawing: all logical cores.
+fn cores() -> usize {
+    thread::available_parallelism().map(|n| n.get()).unwrap_or(1)
+}
+
+/// What every band of a frame needs to know.
+#[derive(Clone, Copy)]
+struct Frame<'a> {
+    rgb: &'a [u8],
+    w: usize,
+    x0: usize,
+    y0: usize,
+    had: bool, // the previous frame is still on screen
+    st: &'a Settings,
+    gamma: &'a [u8; 256],
+}
+
+/// Full detail: draws the rows starting at `first`. `prev` holds only these rows.
+fn detail_band(f: Frame, first: usize, prev: &mut [u64], buf: &mut Vec<u8>) {
+    let Frame { rgb, w, x0, y0, had, st, gamma } = f;
+    buf.clear();
+    let (mut cx, mut cy) = (usize::MAX, usize::MAX);
+    let (mut cur_fg, mut cur_bg) = (u32::MAX, u32::MAX);
+    let pixel = |i: usize| {
+        let mut d = [rgb[i * 3] as f32, rgb[i * 3 + 1] as f32, rgb[i * 3 + 2] as f32];
+        if st.boost {
+            boost_color(&mut d, gamma);
+        }
+        ((d[0] as u32 & 0xFC) << 16) | ((d[1] as u32 & 0xFC) << 8) | (d[2] as u32 & 0xFC)
+    };
+    for (row, cells) in prev.chunks_mut(w).enumerate() {
+        let y = first + row;
+        for (x, cell) in cells.iter_mut().enumerate() {
+            let top = pixel(2 * y * w + x);
+            let bottom = pixel((2 * y + 1) * w + x);
+            let old = *cell;
+            let tol = REDRAW_TOL[st.speed];
+            if had && close((old >> 32) as u32, top, tol) && close(old as u32, bottom, tol) {
+                continue;
+            }
+            // writing into a Vec cannot fail
+            if cy != y || cx != x {
+                let _ = write!(buf, "\x1b[{};{}H", y0 + y + 1, x0 + x + 1);
+            }
+            if cur_fg == u32::MAX || !close(cur_fg, top, REUSE_TOL[st.speed]) {
+                let _ = write!(buf, "\x1b[38;2;{};{};{}m", top >> 16, (top >> 8) & 255, top & 255);
+                cur_fg = top;
+            }
+            if cur_bg == u32::MAX || !close(cur_bg, bottom, REUSE_TOL[st.speed]) {
+                let _ = write!(buf, "\x1b[48;2;{};{};{}m", bottom >> 16, (bottom >> 8) & 255, bottom & 255);
+                cur_bg = bottom;
+            }
+            *cell = ((cur_fg as u64) << 32) | cur_bg as u64;
+            buf.extend_from_slice("▀".as_bytes());
+            cx = x + 1;
+            cy = y;
+        }
+    }
+}
+
+/// Characters mode: draws the rows starting at `first`. `smooth` and `prev` hold only these rows.
+fn ascii_band(f: Frame, first: usize, smooth: &mut [[f32; 3]], prev: &mut [u32], buf: &mut Vec<u8>) {
+    let Frame { rgb, w, x0, y0, had, st, gamma } = f;
+    buf.clear();
+    let (mut cx, mut cy) = (usize::MAX, usize::MAX);
+    let mut cur = u32::MAX;
+    let n = RAMP.len();
+    for (j, (soft, cell)) in smooth.iter_mut().zip(prev.iter_mut()).enumerate() {
+        let (x, y) = (j % w, first + j / w);
+        let i = y * w + x;
+        let p = &rgb[i * 3..i * 3 + 3];
+        let mut c = [p[0] as f32, p[1] as f32, p[2] as f32];
+        if st.smooth && had {
+            for k in 0..3 {
+                c[k] = soft[k] * 0.3 + c[k] * 0.7;
+            }
+        }
+        *soft = c;
+        let mut d = c;
+        if st.boost {
+            boost_color(&mut d, gamma);
+        }
+        let idx = ((luma(&d) / 256.0 * n as f32) as usize).min(n - 1);
+        let ch = RAMP[idx];
+        let color = if ch == b' ' {
+            0
+        } else {
+            ((d[0] as u32 & 0xFC) << 16) | ((d[1] as u32 & 0xFC) << 8) | (d[2] as u32 & 0xFC)
+        };
+        let key = ((idx as u32) << 24) | color;
+        let old = *cell;
+        if had && old >> 24 == key >> 24 && close(old, key, REDRAW_TOL[st.speed]) {
+            continue;
+        }
+        if cy != y || cx != x {
+            let _ = write!(buf, "\x1b[{};{}H", y0 + y + 1, x0 + x + 1);
+        }
+        if ch != b' ' && (cur == u32::MAX || !close(cur, color, REUSE_TOL[st.speed])) {
+            let _ = write!(buf, "\x1b[38;2;{};{};{}m", color >> 16, (color >> 8) & 255, color & 255);
+            cur = color;
+        }
+        // remember the color that is actually on screen
+        *cell = ((idx as u32) << 24) | if ch == b' ' { 0 } else { cur };
+        buf.push(ch);
+        cx = x + 1;
+        cy = y;
+    }
 }
 
 impl Renderer {
@@ -581,7 +704,7 @@ impl Renderer {
         for (i, g) in gamma.iter_mut().enumerate() {
             *g = (255.0 * (i as f32 / 255.0).powf(0.82)).round() as u8;
         }
-        Renderer { w: 0, h: 0, smooth: vec![], prev: vec![], prev_detail: vec![], valid: false, gamma, buf: Vec::with_capacity(1 << 20), wide: Vec::new() }
+        Renderer { w: 0, h: 0, smooth: vec![], prev: vec![], prev_detail: vec![], valid: false, gamma, buf: Vec::with_capacity(1 << 20), wide: Vec::new(), parts: vec![Default::default(); cores()] }
     }
 
     fn reset(&mut self) {
@@ -598,48 +721,18 @@ impl Renderer {
             self.prev_detail = vec![0; w * h];
             self.valid = false;
         }
-        let had = self.valid;
-        self.buf.clear();
-        let (mut cx, mut cy) = (usize::MAX, usize::MAX);
-        let (mut cur_fg, mut cur_bg) = (u32::MAX, u32::MAX);
-        let gamma = self.gamma;
-        let pixel = |i: usize| {
-            let mut d = [rgb[i * 3] as f32, rgb[i * 3 + 1] as f32, rgb[i * 3 + 2] as f32];
-            if st.boost {
-                boost_color(&mut d, &gamma);
+        // split the frame into horizontal bands, one per core
+        let rows = h.div_ceil(self.parts.len()).max(1);
+        let frame = Frame { rgb, w, x0, y0, had: self.valid, st, gamma: &self.gamma };
+        thread::scope(|s| {
+            for (i, (prev, part)) in self.prev_detail.chunks_mut(rows * w).zip(self.parts.iter_mut()).enumerate() {
+                s.spawn(move || {
+                    detail_band(frame, i * rows, prev, &mut part.0);
+                    to_wide(&part.0, &mut part.1);
+                });
             }
-            ((d[0] as u32 & 0xFC) << 16) | ((d[1] as u32 & 0xFC) << 8) | (d[2] as u32 & 0xFC)
-        };
-        for y in 0..h {
-            for x in 0..w {
-                let i = y * w + x;
-                let top = pixel(2 * y * w + x);
-                let bottom = pixel((2 * y + 1) * w + x);
-                let old = self.prev_detail[i];
-                let tol = REDRAW_TOL[st.speed];
-                if had && close((old >> 32) as u32, top, tol) && close(old as u32, bottom, tol) {
-                    continue;
-                }
-                if cy != y || cx != x {
-                    write!(self.buf, "\x1b[{};{}H", y0 + y + 1, x0 + x + 1)?;
-                }
-                if cur_fg == u32::MAX || !close(cur_fg, top, REUSE_TOL[st.speed]) {
-                    write!(self.buf, "\x1b[38;2;{};{};{}m", top >> 16, (top >> 8) & 255, top & 255)?;
-                    cur_fg = top;
-                }
-                if cur_bg == u32::MAX || !close(cur_bg, bottom, REUSE_TOL[st.speed]) {
-                    write!(self.buf, "\x1b[48;2;{};{};{}m", bottom >> 16, (bottom >> 8) & 255, bottom & 255)?;
-                    cur_bg = bottom;
-                }
-                self.prev_detail[i] = ((cur_fg as u64) << 32) | cur_bg as u64;
-                self.buf.extend_from_slice("▀".as_bytes());
-                cx = x + 1;
-                cy = y;
-            }
-        }
-        self.valid = true;
-        self.buf.extend_from_slice(b"\x1b[0m");
-        emit(&self.buf, &mut self.wide, out)
+        });
+        self.finish(h.div_ceil(rows), out)
     }
 
     fn draw(&mut self, rgb: &[u8], w: usize, h: usize, x0: usize, y0: usize, st: &Settings, out: &mut impl Write) -> io::Result<()> {
@@ -650,56 +743,33 @@ impl Renderer {
             self.prev = vec![0; w * h];
             self.valid = false;
         }
-        let had = self.valid;
-        self.buf.clear();
-        let (mut cx, mut cy) = (usize::MAX, usize::MAX);
-        let mut cur = u32::MAX;
-        let n = RAMP.len();
-        for y in 0..h {
-            for x in 0..w {
-                let i = y * w + x;
-                let p = &rgb[i * 3..i * 3 + 3];
-                let mut c = [p[0] as f32, p[1] as f32, p[2] as f32];
-                if st.smooth && had {
-                    let s = &self.smooth[i];
-                    for k in 0..3 {
-                        c[k] = s[k] * 0.3 + c[k] * 0.7;
-                    }
-                }
-                self.smooth[i] = c;
-                let mut d = c;
-                if st.boost {
-                    boost_color(&mut d, &self.gamma);
-                }
-                let idx = ((luma(&d) / 256.0 * n as f32) as usize).min(n - 1);
-                let ch = RAMP[idx];
-                let color = if ch == b' ' {
-                    0
-                } else {
-                    ((d[0] as u32 & 0xFC) << 16) | ((d[1] as u32 & 0xFC) << 8) | (d[2] as u32 & 0xFC)
-                };
-                let key = ((idx as u32) << 24) | color;
-                let old = self.prev[i];
-                if had && old >> 24 == key >> 24 && close(old, key, REDRAW_TOL[st.speed]) {
-                    continue;
-                }
-                if cy != y || cx != x {
-                    write!(self.buf, "\x1b[{};{}H", y0 + y + 1, x0 + x + 1)?;
-                }
-                if ch != b' ' && (cur == u32::MAX || !close(cur, color, REUSE_TOL[st.speed])) {
-                    write!(self.buf, "\x1b[38;2;{};{};{}m", color >> 16, (color >> 8) & 255, color & 255)?;
-                    cur = color;
-                }
-                // remember the color that is actually on screen
-                self.prev[i] = ((idx as u32) << 24) | if ch == b' ' { 0 } else { cur };
-                self.buf.push(ch);
-                cx = x + 1;
-                cy = y;
+        let rows = h.div_ceil(self.parts.len()).max(1);
+        let frame = Frame { rgb, w, x0, y0, had: self.valid, st, gamma: &self.gamma };
+        thread::scope(|s| {
+            let bands = self.smooth.chunks_mut(rows * w).zip(self.prev.chunks_mut(rows * w));
+            for (i, ((smooth, prev), part)) in bands.zip(self.parts.iter_mut()).enumerate() {
+                s.spawn(move || {
+                    ascii_band(frame, i * rows, smooth, prev, &mut part.0);
+                    to_wide(&part.0, &mut part.1);
+                });
             }
-        }
+        });
+        self.finish(h.div_ceil(rows), out)
+    }
+
+    /// Joins the bands in order and writes the whole frame at once.
+    fn finish(&mut self, bands: usize, out: &mut impl Write) -> io::Result<()> {
         self.valid = true;
-        self.buf.extend_from_slice(b"\x1b[0m");
-        emit(&self.buf, &mut self.wide, out)
+        self.buf.clear();
+        self.wide.clear();
+        for (text, wide) in &self.parts[..bands] {
+            self.buf.extend_from_slice(text);
+            self.wide.extend_from_slice(wide);
+        }
+        const END: &str = "\x1b[0m";
+        self.buf.extend_from_slice(END.as_bytes());
+        self.wide.extend(END.encode_utf16());
+        emit(&self.buf, &self.wide, out)
     }
 }
 
@@ -724,18 +794,27 @@ fn snapshot(ff: &Path, file: &Path, t: f64, boost: bool) -> Result<(PathBuf, usi
     }
     let gamma = Renderer::new().gamma;
     let n = RAMP.len();
-    let mut text = Vec::with_capacity((w + 2) * h);
-    for row in o.stdout[..w * h * 3].chunks_exact(w * 3) {
-        for p in row.chunks_exact(3) {
-            let mut d = [p[0] as f32, p[1] as f32, p[2] as f32];
-            if boost {
-                boost_color(&mut d, &gamma);
-            }
-            let idx = ((luma(&d) / 256.0 * n as f32) as usize).min(n - 1);
-            text.push(RAMP[idx]);
+    let line = w + 2; // characters plus "\r\n"
+    let mut text = vec![0u8; line * h];
+    let rows = h.div_ceil(cores());
+    thread::scope(|s| {
+        for (pixels, chars) in o.stdout[..w * h * 3].chunks(rows * w * 3).zip(text.chunks_mut(rows * line)) {
+            let gamma = &gamma;
+            s.spawn(move || {
+                for (row, out) in pixels.chunks_exact(w * 3).zip(chars.chunks_exact_mut(line)) {
+                    for (p, ch) in row.chunks_exact(3).zip(out.iter_mut()) {
+                        let mut d = [p[0] as f32, p[1] as f32, p[2] as f32];
+                        if boost {
+                            boost_color(&mut d, gamma);
+                        }
+                        let idx = ((luma(&d) / 256.0 * n as f32) as usize).min(n - 1);
+                        *ch = RAMP[idx];
+                    }
+                    out[w..].copy_from_slice(b"\r\n");
+                }
+            });
         }
-        text.extend_from_slice(b"\r\n");
-    }
+    });
     let stem = file.file_stem().and_then(|s| s.to_str()).unwrap_or("frame");
     let path = std::env::current_dir()
         .map_err(|e| e.to_string())?
@@ -745,6 +824,11 @@ fn snapshot(ff: &Path, file: &Path, t: f64, boost: bool) -> Result<(PathBuf, usi
 }
 
 // ---------- player ----------
+
+/// In raw mode Ctrl+C arrives as an ordinary key.
+fn is_ctrl_c(k: &event::KeyEvent) -> bool {
+    k.modifiers.contains(event::KeyModifiers::CONTROL) && matches!(k.code, KeyCode::Char('c') | KeyCode::Char('C'))
+}
 
 fn play(out: &mut io::Stdout, ff: &Path, file: &Path, st: &mut Settings) -> io::Result<Option<String>> {
     let Some(info) = probe(ff, file) else {
@@ -766,12 +850,16 @@ fn play(out: &mut io::Stdout, ff: &Path, file: &Path, st: &mut Settings) -> io::
     let (mut base, mut n) = (0.0f64, 0u64);
     let mut rend = Renderer::new();
     let mut restart = false; // restart the decoder after a mode change
+    let (mut seen, mut since) = ((tw, th), Instant::now()); // last window size and when it appeared
 
     'main: loop {
         while event::poll(Duration::ZERO)? {
             if let Event::Key(k) = event::read()? {
                 if k.kind != KeyEventKind::Press {
                     continue;
+                }
+                if is_ctrl_c(&k) {
+                    break 'main;
                 }
                 match k.code {
                     KeyCode::Esc | KeyCode::Char('q') | KeyCode::Char('Q') | KeyCode::Char('\u{439}') | KeyCode::Char('\u{419}') => break 'main,
@@ -783,6 +871,9 @@ fn play(out: &mut io::Stdout, ff: &Path, file: &Path, st: &mut Settings) -> io::
                         loop {
                             if let Event::Key(k) = event::read()? {
                                 if k.kind == KeyEventKind::Press {
+                                    if is_ctrl_c(&k) {
+                                        break 'main;
+                                    }
                                     match k.code {
                                         KeyCode::Char(' ') => break,
                                         KeyCode::F(11) => toggle_fullscreen(),
@@ -830,7 +921,12 @@ fn play(out: &mut io::Stdout, ff: &Path, file: &Path, st: &mut Settings) -> io::
         }
 
         let (nw, nh) = terminal::size()?;
-        if (nw, nh) != (tw, th) || restart {
+        if (nw, nh) != seen {
+            seen = (nw, nh);
+            since = Instant::now();
+        }
+        // dragging a window gives many sizes in a row: react once it stops changing
+        if ((nw, nh) != (tw, th) && since.elapsed() >= Duration::from_millis(200)) || restart {
             tw = nw;
             th = nh;
             out.write_all(b"\x1b[0m\x1b[2J")?;
@@ -839,6 +935,7 @@ fn play(out: &mut io::Stdout, ff: &Path, file: &Path, st: &mut Settings) -> io::
             if nd != dims || restart {
                 restart = false;
                 let _ = vchild.kill();
+                let _ = vchild.wait();
                 let t = media(paused);
                 match spawn_video(ff, file, t, nd.0, nd.1, fps, st) {
                     Some((c, r, e)) => {
@@ -917,7 +1014,7 @@ fn play_original(ff: &Path, file: &Path) -> Option<String> {
 #[cfg(windows)]
 const FFMPEG_HELP: &str = "ffmpeg not found! Put ffmpeg.exe next to the program or run: winget install Gyan.FFmpeg";
 #[cfg(not(windows))]
-const FFMPEG_HELP: &str = "ffmpeg not found! Install the ffmpeg package (for example: sudo apt install ffmpeg)";
+const FFMPEG_HELP: &str = "ffmpeg not found! Install the ffmpeg package (apt, dnf or pacman)";
 
 const VIDEO_EXT: [&str; 5] = ["mp4", "mkv", "avi", "webm", "mov"];
 
@@ -929,16 +1026,28 @@ fn pick_video() -> Result<Option<PathBuf>, String> {
 /// On Linux the system dialog is used: zenity (GNOME) or kdialog (KDE).
 #[cfg(not(windows))]
 fn pick_video() -> Result<Option<PathBuf>, String> {
-    let masks: Vec<String> = VIDEO_EXT.iter().map(|e| format!("*.{e}")).collect();
+    use std::os::unix::ffi::OsStringExt;
+    // file masks are case-sensitive here, so list both spellings
+    let masks: Vec<String> = VIDEO_EXT.iter().flat_map(|e| [format!("*.{e}"), format!("*.{}", e.to_uppercase())]).collect();
     let masks = masks.join(" ");
     let dialogs = [
         ("zenity", vec!["--file-selection".to_string(), format!("--file-filter=Video | {masks}")]),
         ("kdialog", vec!["--getopenfilename".to_string(), ".".to_string(), masks.clone()]),
     ];
+    let screen = std::env::var_os("DISPLAY").is_some() || std::env::var_os("WAYLAND_DISPLAY").is_some();
     for (program, args) in dialogs {
-        if let Ok(o) = Command::new(program).args(&args).stdin(Stdio::null()).stderr(Stdio::null()).output() {
-            let path = String::from_utf8_lossy(&o.stdout).trim_end_matches('\n').to_string();
-            return Ok((o.status.success() && !path.is_empty()).then(|| PathBuf::from(path)));
+        let Ok(o) = Command::new(program).args(&args).stdin(Stdio::null()).stderr(Stdio::null()).output() else {
+            continue; // not installed
+        };
+        let mut path = o.stdout;
+        if path.last() == Some(&b'\n') {
+            path.pop();
+        }
+        if o.status.success() && !path.is_empty() {
+            return Ok(Some(PathBuf::from(std::ffi::OsString::from_vec(path))));
+        }
+        if screen && o.status.code() == Some(1) {
+            return Ok(None); // Cancel
         }
     }
     Err("No file dialog: install zenity or kdialog, or put the video into the program folder.".into())
@@ -1070,10 +1179,13 @@ fn menu(out: &mut io::Stdout, ff: &Path, ffmpeg_present: bool) -> io::Result<()>
             continue;
         }
         let activate = |code: KeyCode| matches!(code, KeyCode::Enter | KeyCode::Right | KeyCode::Left | KeyCode::Char(' '));
+        if is_ctrl_c(&k) {
+            return Ok(());
+        }
         match k.code {
             KeyCode::Up => sel = if sel == 0 { items.len() - 1 } else { sel - 1 },
             KeyCode::Down => sel = (sel + 1) % items.len(),
-            KeyCode::Esc => return Ok(()),
+            KeyCode::Esc | KeyCode::Char('q') | KeyCode::Char('Q') | KeyCode::Char('\u{439}') | KeyCode::Char('\u{419}') => return Ok(()),
             KeyCode::F(11) => toggle_fullscreen(),
             c if activate(c) => match items[sel] {
                 Item::File(i) => {
@@ -1087,7 +1199,7 @@ fn menu(out: &mut io::Stdout, ff: &Path, ffmpeg_present: bool) -> io::Result<()>
                         // 4K: tiny font while the video plays; characters or pixels follow the detail setting
                         let font = SmallFont::apply(PIXEL_HEIGHTS[st.pixel]);
                         let mut note = play(out, ff, &path, &mut st)?;
-                        if font.is_none() {
+                        if font.is_none() && note.is_none() {
                             note = Some("This console does not allow changing the font: shrink it by hand (Ctrl and minus).".into());
                         }
                         drop(font);
@@ -1132,6 +1244,8 @@ fn menu(out: &mut io::Stdout, ff: &Path, ffmpeg_present: bool) -> io::Result<()>
 }
 
 fn main() -> io::Result<()> {
+    // enables ANSI sequences on Windows; Linux terminals support them already
+    #[cfg(windows)]
     let _ = crossterm::ansi_support::supports_ansi();
     let ff = find_ffmpeg();
     // runner4.exe --snapshot <video> [second]
@@ -1161,6 +1275,13 @@ fn main() -> io::Result<()> {
             let _ = execute!(out, terminal::SetSize(c.max(214), r.max(61)));
         }
     }
+    // if the program crashes, give the terminal back in a usable state
+    let hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        let _ = execute!(io::stdout(), cursor::Show, terminal::LeaveAlternateScreen);
+        let _ = terminal::disable_raw_mode();
+        hook(info);
+    }));
     terminal::enable_raw_mode()?;
     execute!(out, terminal::EnterAlternateScreen, cursor::Hide, terminal::SetTitle("Runner 4.0 — ASCII Player"))?;
     let res = menu(&mut out, &ff, present);

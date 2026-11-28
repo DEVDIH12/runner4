@@ -59,10 +59,14 @@ also build it yourself from the source code (see below).
    # Fedora
    sudo dnf install ffmpeg-free gcc pkgconf-pkg-config alsa-lib-devel zenity
    # Arch / Manjaro
-   sudo pacman -S ffmpeg base-devel alsa-lib zenity
+   sudo pacman -S ffmpeg base-devel alsa-lib pipewire-alsa zenity
    ```
 
-2. Install Rust from <https://rustup.rs>.
+2. Install Rust **1.78 or newer** from <https://rustup.rs>.
+
+   Fedora: if a video does not start, enable [RPM Fusion](https://rpmfusion.org) and
+   run `sudo dnf swap ffmpeg-free ffmpeg --allowerasing`. Arch with PulseAudio:
+   install `pulseaudio-alsa` instead of `pipewire-alsa`.
 3. Download `Runner4-Linux.tar.gz` from [Releases](../../releases/latest) and unpack
    it, or clone the repository. Copy your videos into that folder and run:
 
@@ -93,7 +97,7 @@ font smaller (**Ctrl + mouse wheel**).
 | Q, Esc | back to the menu; from the menu, exit |
 
 D, S and Q also work with the Russian keyboard layout. On Linux fullscreen is
-handled by the terminal itself.
+handled by the terminal itself. Linux errors are saved to `runner4.log`.
 
 ## Settings
 
@@ -166,6 +170,7 @@ The program appears in `target/release/`. On Windows, `Run.bat` builds and start
 - Each frame is turned into characters and ANSI truecolor codes.
 - Only the cells that changed are redrawn, and a frame is written in one call.
 - Late frames are skipped so the picture stays in sync with the sound.
+- Frames are prepared on all processor cores.
 
 Libraries: [crossterm](https://crates.io/crates/crossterm),
 [rodio](https://crates.io/crates/rodio), [rfd](https://crates.io/crates/rfd).
